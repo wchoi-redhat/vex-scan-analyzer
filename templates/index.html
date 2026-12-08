@@ -1,0 +1,586 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>RHEL VEX & SBOM Vulnerability Scanner</title>
+    <link href="{{ url_for('static', filename='vendor/bootstrap/bootstrap.min.css') }}" rel="stylesheet">
+    <link href="{{ url_for('static', filename='vendor/bootstrap-icons/font/bootstrap-icons.min.css') }}" rel="stylesheet">
+    <style>
+        .badge-sev-critical { background-color: #dc3545; color: white; }
+        .badge-sev-high { background-color: #fd7e14; color: white; }
+        .badge-sev-medium { background-color: #ffc107; color: black; }
+        .badge-sev-low { background-color: #6c757d; color: white; }
+        .cve-scroll-box { max-height: 80px; overflow-y: auto; font-size: 0.8rem; }
+        .impact-card { background: linear-gradient(125deg, #102a3a, #14532d); color: #fff; overflow: hidden; }
+        .impact-number { font-size: clamp(2rem, 5vw, 3.6rem); font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums; }
+        .impact-track { height: 10px; background: rgba(255,255,255,.2); border-radius: 999px; overflow: hidden; }
+        .impact-fill { width: 100%; height: 100%; background: #fbbf24; border-radius: inherit; }
+    </style>
+</head>
+<body class="bg-light">
+    <nav class="navbar navbar-dark bg-dark shadow-sm">
+        <div class="container-fluid">
+            <span class="navbar-brand mb-0 h1"><i class="bi bi-shield-check text-success"></i> RHEL VEX & SBOM Vulnerability Scanner</span>
+            <div>
+                <button class="btn btn-outline-light btn-sm me-2" id="syncVexBtn" onclick="syncVexData()" {% if offline_mode %}disabled title="오프라인 번들을 가져와 VEX 문서를 갱신하세요"{% endif %}><i class="bi bi-arrow-repeat"></i> VEX DB 동기화</button>
+                {% if offline_mode %}<span class="badge bg-warning text-dark me-2">오프라인 · 로컬 데이터 기준</span>{% endif %}
+                <span id="vexStatusBadge" class="badge bg-success me-2 {% if not vex_archive_name or offline_mode %}d-none{% endif %}" title="{% if vex_archive_name %}기준 아카이브 {{ vex_archive_name }}{% endif %}{% if vex_sync.last_success %} · 마지막 증분 동기화 {{ vex_sync.last_success[:16] | replace('T', ' ') }} UTC{% endif %}{% if vex_sync.auto_hours %} · {{ vex_sync.auto_hours | round(1) }}시간마다 자동 증분 동기화{% endif %} · 주간 스냅숏 자동 갱신 {{ '켜짐' if vex_sync.archive_auto_update else '꺼짐' }}">VEX DB {% if vex_sync.last_success %}동기화 {{ vex_sync.last_success[5:16] | replace('T', ' ') }} UTC{% else %}동기화됨{% endif %}</span>
+                <span class="text-muted small">Red Hat Hardened Images (Syft & Grype) + CSAF VEX</span>
+            </div>
+        </div>
+    </nav>
+
+    <div class="container my-4">
+        <div class="row g-4">
+            <!-- Control Panel -->
+            <div class="col-lg-4">
+                <div class="card shadow-sm">
+                    <div class="card-header bg-primary text-white">
+                        <h5 class="card-title mb-0"><i class="bi bi-cpu"></i> 대상 스캔 및 OS 타깃 설정</h5>
+                    </div>
+                    <div class="card-body">
+                        <form id="scanForm">
+                            <div class="mb-3">
+                                <label for="host" class="form-label">타깃 RHEL 호스트 (IP 또는 도메인)</label>
+                                <input type="text" class="form-control" id="host" placeholder="예: rhel.example.com">
+                                <div class="form-text">타깃의 OS 버전(RHEL 8/9 등) 및 RPM DB를 자동 확인합니다.</div>
+                            </div>
+
+                            <div class="mb-3 form-check">
+                                <input type="checkbox" class="form-check-input" id="runAnsible" checked>
+                                <label class="form-check-label" for="runAnsible">Ansible로 Syft SBOM 및 OS 팩트 수집</label>
+                            </div>
+
+                            <div class="mb-3 form-check p-3 bg-light border rounded">
+                                <input type="checkbox" class="form-check-input ms-0 me-2" id="filterOsOnly" checked>
+                                <label class="form-check-label fw-bold" for="filterOsOnly">
+                                    <i class="bi bi-funnel-fill text-primary"></i> Red Hat VEX 교차 확인 항목만 상세 목록에 표시 (권장)
+                                </label>
+                                <div class="form-text small mt-1">Grype 탐지 결과 중 Red Hat VEX에 판정이 있는 항목만 상세 목록에 보여줍니다. 분류별 건수는 항상 전체를 표시합니다.</div>
+                            </div>
+
+                            <div class="mb-3">
+                                <label for="existingSbom" class="form-label">또는 기존 SBOM 파일 선택</label>
+                                <select class="form-select" id="existingSbom">
+                                    <option value="">-- 새로 수집 또는 선택 --</option>
+                                    {% for f in sbom_files %}
+                                    <option value="{{ f }}">{{ f }}</option>
+                                    {% endfor %}
+                                </select>
+                            </div>
+
+                            <button type="submit" class="container btn btn-success w-100" id="submitBtn">
+                                <i class="bi bi-play-fill"></i> 취약점 분석 시작
+                            </button>
+                        </form>
+                    </div>
+                </div>
+
+                <!-- Info Card -->
+                <div class="card shadow-sm mt-4">
+                    <div class="card-header bg-secondary text-white">
+                        <h6 class="mb-0"><i class="bi bi-info-circle"></i> 정밀 OS 버전 타깃팅 안내</h6>
+                    </div>
+                    <div class="card-body small text-muted">
+                        <ul class="ps-3 mb-0">
+                            <li><strong>OS 팩트 자동 감지:</strong> 타깃의 배포판 버전과 아키텍처를 수집해 판정할 제품 스트림(예: RHEL 9 메인 스트림)을 정합니다.</li>
+                            <li><strong>Grype 탐지:</strong> RPM DB 기반 SBOM에서 취약 후보(CVE × 패키지)를 찾습니다.</li>
+                            <li><strong>Red Hat VEX 판정:</strong> 각 후보를 Red Hat CSAF VEX의 해당 스트림·패키지 판정(수정·영향·영향 없음·분석 중)과 대조하고, VEX에 근거가 없는 항목은 Grype 단독으로 따로 집계합니다.</li>
+                        </ul>
+                        {% if offline_mode %}<div class="alert alert-warning mt-3 mb-0 py-2">저장된 Grype DB와 VEX 문서만 사용합니다. VEX가 없는 항목은 미확인으로 남습니다.{% if offline_bundle.created_utc %}<br>번들 생성: {{ offline_bundle.created_utc[:10] }} · VEX 문서 {{ offline_bundle.vex_cached_documents }}개 ({{ offline_bundle.vex_scope }}){% endif %}</div>{% endif %}
+                    </div>
+                </div>
+            </div>
+
+            <!-- Results Panel -->
+            <div class="col-lg-8">
+                <div class="card shadow-sm">
+                    <div class="card-header bg-white d-flex justify-content-between align-items-center">
+                        <h5 class="mb-0"><i class="bi bi-list-columns-reverse"></i> 취약점 분석 보고서</h5>
+                        <div class="d-flex align-items-center gap-2 flex-wrap justify-content-end">
+                            <button id="downloadReportBtn" class="btn btn-danger btn-sm d-none" onclick="downloadReport()"><i class="bi bi-file-earmark-pdf"></i> 보고서 준비</button>
+                            <a id="reportOpenLink" class="btn btn-outline-danger btn-sm d-none" target="_blank" rel="noopener"><i class="bi bi-printer"></i> 인쇄용 열기</a>
+                            <a id="reportDownloadLink" class="btn btn-outline-secondary btn-sm d-none" download="vex-scan-report.html"><i class="bi bi-download"></i> HTML 다운로드</a>
+                            <span id="resultMeta" class="badge bg-secondary">대기 중</span>
+                        </div>
+                    </div>
+                    <div class="card-body">
+                        <p id="reportStatus" class="small text-success text-end d-none" role="status" aria-live="polite"></p>
+                        <div id="loading" class="text-center py-5 d-none">
+                            <div class="spinner-border text-primary" role="status">
+                                <span class="visually-hidden">Loading...</span>
+                            </div>
+                            <p class="mt-2 text-muted">타깃 시스템의 OS 버전을 확인하고 적합한 CVE 및 VEX 데이터를 분석 중입니다...</p>
+                            <p id="analysisProgress" class="small text-primary mb-0 text-truncate" role="status" aria-live="polite">분석 요청을 준비 중입니다.</p>
+                            <div id="analysisFileEvents" class="text-start small mt-3 mx-auto" style="max-height: 160px; overflow-y: auto;" aria-label="분석 파일 변경 내역"></div>
+                        </div>
+
+                        <div id="resultsContainer">
+                            <p class="text-muted text-center py-5">왼쪽 패널에서 타깃 호스트를 입력하고 분석을 시작하세요.</p>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const offlineMode = {{ offline_mode | tojson }};
+        const CATEGORY_LABELS = {
+            actionable: '조치 대상',
+            affected_no_fix: '패치 미제공 (Red Hat 판정)',
+            under_investigation: 'Red Hat 분석 중',
+            vex_fixed_installed: '수정 빌드 이미 설치',
+            not_affected: '영향 없음 (오탐)',
+            grype_only_no_vex: 'Grype 단독 · VEX 문서 없음',
+            grype_only_no_entry: 'Grype 단독 · 패키지 항목 없음',
+            vex_unverified: 'VEX 미확인',
+        };
+        const CATEGORY_BADGES = {
+            actionable: 'bg-danger', affected_no_fix: 'bg-warning text-dark', under_investigation: 'bg-info text-dark',
+            vex_fixed_installed: 'bg-success', not_affected: 'bg-secondary', grype_only_no_vex: 'bg-light text-dark border',
+            grype_only_no_entry: 'bg-light text-dark border', vex_unverified: 'bg-light text-muted border',
+        };
+        const DETAIL_ROW_LIMIT = 1000;
+        function esc(value) {
+            return String(value ?? '').replace(/[&<>"']/g, ch => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[ch]));
+        }
+        function cveLink(cveId, cls) {
+            const safe = esc(cveId);
+            if (offlineMode || !/^CVE-\d{4}-\d{4,}$/.test(cveId || '')) return `<span class="${cls}">${safe}</span>`;
+            return `<a href="https://access.redhat.com/security/cve/${safe}" target="_blank" rel="noopener" class="${cls}">${safe}</a>`;
+        }
+        function severityClass(sev) {
+            const s = (sev || '').toLowerCase();
+            if (s === 'critical') return 'badge-sev-critical';
+            if (s === 'important' || s === 'high') return 'badge-sev-high';
+            if (s === 'moderate' || s === 'medium') return 'badge-sev-medium';
+            return 'badge-sev-low';
+        }
+        function fmtTs(value) {
+            return value ? esc(String(value).slice(0, 16).replace('T', ' ')) + ' UTC' : '알 수 없음';
+        }
+        function freshnessNote(data, dis) {
+            const f = data.data_freshness || {};
+            const n = (v) => Number(v || 0).toLocaleString('ko-KR');
+            const basis = {delta_checkpoint: '증분 동기화 기준', archive_date: '아카이브 날짜 기준'}[f.vex_basis] || '';
+            const times = `Grype DB 빌드 ${fmtTs(f.grype_db_built)} · Red Hat VEX ${fmtTs(f.vex_data_time)}${basis ? ` (${basis})` : ''}`;
+            const gap = Number(dis.affected_no_fix_grype_fixed || 0) + Number(dis.actionable_grype_newer_fix || 0);
+            const other = Number(dis.vex_fixed_installed_grype_fixed || 0) + Number(dis.actionable_grype_not_fixed || 0);
+            let html = `<div class="small text-muted mt-1"><i class="bi bi-database"></i> 데이터 기준 시각: ${times}</div>`;
+            if (f.vex_pending) {
+                html += `<div class="small text-warning mt-1"><i class="bi bi-exclamation-triangle"></i> 증분 동기화에 실패한 VEX 문서 ${n(f.vex_pending)}개가 있어 해당 문서는 이전 버전입니다 (다음 동기화 때 다시 받음).</div>`;
+            }
+            if (f.vex_older) {
+                html += `<div class="alert alert-warning small py-2 mt-2 mb-0"><i class="bi bi-clock-history"></i> <strong>로컬 Red Hat VEX가 Grype DB보다 오래되었습니다.</strong>`
+                    + (gap ? ` Grype는 수정 빌드를 알지만 VEX에 아직 없는 매치 ${n(dis.affected_no_fix_grype_fixed)}건(현재 '패치 미제공'), Grype가 더 새 수정 빌드를 아는 조치 대상 ${n(dis.actionable_grype_newer_fix)}건이 있습니다.` : '')
+                    + ' VEX DB를 동기화한 뒤 다시 분석하세요.</div>';
+            } else if (gap || other) {
+                html += `<div class="small text-muted mt-1"><i class="bi bi-info-circle"></i> Grype와 Red Hat VEX의 판단이 다른 매치 ${n(gap + other)}건은 VEX 기준으로 분류했습니다`
+                    + (f.comparable ? ' (VEX 데이터가 Grype DB보다 최신이므로 데이터 기준일 차이가 아님).' : ' (데이터 기준 시각을 비교할 수 없음).') + '</div>';
+            }
+            return html;
+        }
+        function renderDetailRows(rows) {
+            const body = document.getElementById('detailBody');
+            if (!body) return;
+            const category = document.getElementById('categoryFilter').value;
+            const query = document.getElementById('detailSearch').value.trim().toLowerCase();
+            const filtered = rows.filter(r => (!category || r.category === category)
+                && (!query || r.cve.toLowerCase().includes(query) || (r.pkg || '').toLowerCase().includes(query)));
+            body.innerHTML = filtered.slice(0, DETAIL_ROW_LIMIT).map(r => `
+                <tr>
+                    <td>${cveLink(r.cve, 'fw-bold')}</td>
+                    <td>${esc(r.pkg)}${r.src && r.src !== r.pkg ? `<div class="small text-muted">${esc(r.src)}</div>` : ''}</td>
+                    <td><code>${esc(r.installed)}</code></td>
+                    <td><code>${esc(r.fixed || '-')}</code></td>
+                    <td><span class="badge ${severityClass(r.severity)}">${esc(r.severity)}</span></td>
+                    <td><span class="badge ${CATEGORY_BADGES[r.category] || 'bg-light text-dark'}">${esc(CATEGORY_LABELS[r.category] || r.category)}</span>
+                        <div class="small text-muted">${esc(r.reason)}</div></td>
+                </tr>`).join('') || '<tr><td colspan="6" class="text-center text-muted py-4">해당하는 항목이 없습니다.</td></tr>';
+            document.getElementById('detailCount').textContent = filtered.length > DETAIL_ROW_LIMIT
+                ? `${filtered.length.toLocaleString('ko-KR')}건 중 ${DETAIL_ROW_LIMIT.toLocaleString('ko-KR')}건 표시 · 분류나 검색어로 좁혀 보세요`
+                : `${filtered.length.toLocaleString('ko-KR')}건`;
+        }
+        async function syncVexData() {
+            const btn = document.getElementById('syncVexBtn');
+            btn.disabled = true;
+            btn.innerHTML = '<span class="spinner-border spinner-border-sm" role="status"></span> 동기화 중...';
+            try {
+                const res = await fetch('/api/sync-vex', { method: 'POST' });
+                const data = await res.json();
+                if (!['success', 'partial'].includes(data.status)) {
+                    throw new Error(data.message || `동기화 실패 (HTTP ${res.status})`);
+                }
+                document.getElementById('vexStatusBadge').classList.remove('d-none');
+                alert(data.message || '동기화 완료');
+            } catch (err) {
+                alert('VEX DB 동기화 중 오류 발생: ' + err.message);
+            } finally {
+                btn.disabled = false;
+                btn.innerHTML = '<i class="bi bi-arrow-repeat"></i> VEX DB 동기화';
+            }
+        }
+
+        async function downloadReport() {
+            if (!lastResultData) {
+                alert('분석 결과가 없습니다.');
+                return;
+            }
+            const btn = document.getElementById('downloadReportBtn');
+            const status = document.getElementById('reportStatus');
+            const origText = btn.innerHTML;
+            btn.disabled = true;
+            btn.innerHTML = '<span class="spinner-border spinner-border-sm" role="status"></span> 생성 중...';
+            status.textContent = '인쇄용 보고서를 준비하고 있습니다.';
+            status.classList.remove('d-none');
+            try {
+                const { host, target_os, target_stream, classification, package_updates, out_of_scope_packages, vex_source, vex_archive, vex_sync, data_freshness } = lastResultData;
+                const resp = await fetch('/api/report/html', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({ host, target_os, target_stream, classification, package_updates, out_of_scope_packages, vex_source, vex_archive, vex_sync, data_freshness })
+                });
+                if (!resp.ok) {
+                    throw new Error(`리포트 생성 실패 (HTTP ${resp.status})`);
+                }
+                const html = await resp.text();
+                if (reportObjectUrl) URL.revokeObjectURL(reportObjectUrl);
+                reportObjectUrl = URL.createObjectURL(new Blob([html], {type: 'text/html;charset=utf-8'}));
+                const openLink = document.getElementById('reportOpenLink');
+                const downloadLink = document.getElementById('reportDownloadLink');
+                openLink.href = reportObjectUrl;
+                downloadLink.href = reportObjectUrl;
+                openLink.classList.remove('d-none');
+                downloadLink.classList.remove('d-none');
+                status.textContent = '보고서 준비 완료 · 인쇄용 열기 또는 HTML 다운로드를 누르세요.';
+            } catch (err) {
+                status.textContent = '보고서 생성 실패 · ' + err.message;
+                status.classList.replace('text-success', 'text-danger');
+                alert('리포트 생성 중 오류가 발생했습니다: ' + err.message);
+            } finally {
+                btn.disabled = false;
+                btn.innerHTML = origText;
+            }
+        }
+
+        document.getElementById('scanForm').addEventListener('submit', async function(e) {
+            e.preventDefault();
+            const host = document.getElementById('host').value;
+            const runAnsible = document.getElementById('runAnsible').checked;
+            const filterOsOnly = document.getElementById('filterOsOnly').checked;
+            const existingSbom = document.getElementById('existingSbom').value;
+
+            let sbomFile = existingSbom;
+            if (!sbomFile && host) {
+                sbomFile = host + '-sbom.json';
+            }
+
+            if (!host && !sbomFile) {
+                alert('타깃 호스트 또는 기존 SBOM 파일을 지정해주세요.');
+                return;
+            }
+
+            lastResultData = null;
+            if (reportObjectUrl) {
+                URL.revokeObjectURL(reportObjectUrl);
+                reportObjectUrl = null;
+            }
+            document.getElementById('downloadReportBtn').classList.add('d-none');
+            document.getElementById('reportOpenLink').classList.add('d-none');
+            document.getElementById('reportDownloadLink').classList.add('d-none');
+            document.getElementById('reportStatus').classList.add('d-none');
+            document.getElementById('reportStatus').classList.replace('text-danger', 'text-success');
+
+            const loading = document.getElementById('loading');
+            const container = document.getElementById('resultsContainer');
+            const metaBadge = document.getElementById('resultMeta');
+            const submitBtn = document.getElementById('submitBtn');
+            const progressLine = document.getElementById('analysisProgress');
+            const fileEvents = document.getElementById('analysisFileEvents');
+            const progressId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+            let progressPollBusy = false;
+            let lastFileSeq = 0;
+
+            progressLine.textContent = '분석 요청을 준비 중입니다.';
+            fileEvents.replaceChildren();
+            const pollProgress = async () => {
+                if (progressPollBusy) return;
+                progressPollBusy = true;
+                try {
+                    const res = await fetch(`/api/analyze-progress/${progressId}?since=${lastFileSeq}`, { cache: 'no-store' });
+                    if (res.ok) {
+                        const progress = await res.json();
+                        progressLine.textContent = `${progress.message} · 경과 ${progress.elapsed_seconds}초`;
+                        progressLine.title = progress.message;
+                        for (const event of progress.events || []) {
+                            const row = document.createElement('div');
+                            row.className = 'font-monospace text-muted text-truncate border-bottom py-1';
+                            row.textContent = `[${new Date(event.timestamp * 1000).toLocaleTimeString('ko-KR', {hour12: false})}] ${event.action} · ${event.path}`;
+                            row.title = event.path;
+                            fileEvents.appendChild(row);
+                            lastFileSeq = event.seq;
+                            if (fileEvents.childElementCount > 50) fileEvents.firstElementChild.remove();
+                        }
+                        fileEvents.scrollTop = fileEvents.scrollHeight;
+                    }
+                } catch (_) {
+                    // The analysis request will report connection errors separately.
+                } finally {
+                    progressPollBusy = false;
+                }
+            };
+
+            loading.classList.remove('d-none');
+            container.innerHTML = '';
+            metaBadge.textContent = '분석 중...';
+            metaBadge.className = 'badge bg-warning text-dark';
+            submitBtn.disabled = true;
+            const progressTimer = setInterval(pollProgress, 1000);
+            pollProgress();
+
+            try {
+                const response = await fetch('/api/analyze', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({
+                        host: host,
+                        sbom_file: sbomFile,
+                        run_ansible: runAnsible && !!host,
+                        vex_only: filterOsOnly,
+                        progress_id: progressId
+                    })
+                });
+
+                const data = await response.json();
+                loading.classList.add('d-none');
+                submitBtn.disabled = false;
+
+                if (!response.ok) {
+                    metaBadge.textContent = '오류 발생';
+                    metaBadge.className = 'badge bg-danger';
+                    container.innerHTML = `<div class="alert alert-danger"><strong>오류:</strong> ${esc(data.error || '알 수 없는 오류')} <br><small class="font-monospace" style="white-space: pre-wrap">${esc(data.stderr || data.details || '')}</small></div>`;
+                    return;
+                }
+
+                const targetOs = data.target_os || {};
+                const cls = data.classification || {};
+                const cat = cls.categories || {};
+                const grp = cls.groups || {};
+                const total = cls.total || {matches: 0, cves: 0};
+                const pkgUpdates = data.package_updates || [];
+                const outOfScope = data.out_of_scope_packages || {};
+                const n = (v) => Number(v || 0).toLocaleString('ko-KR');
+                const pct = (v) => total.matches ? `${(Number(v || 0) / total.matches * 100).toFixed(1)}%` : '0.0%';
+                const c = (key) => cat[key] || {matches: 0, cves: 0};
+                const actionableCount = c('actionable').matches;
+
+                metaBadge.textContent = `완료 (Grype 매치 ${n(total.matches)}건)`;
+                metaBadge.className = 'badge bg-success';
+                lastResultData = data;
+                document.getElementById('downloadReportBtn').classList.remove('d-none');
+
+                const categoryRow = (key, label, note, rowClass = '') => `
+                    <tr class="${rowClass}">
+                        <td class="ps-4">${label}</td>
+                        <td class="text-end">${n(c(key).matches)}</td>
+                        <td class="text-end">${n(c(key).cves)}</td>
+                        <td class="text-end">${pct(c(key).matches)}</td>
+                        <td class="small">${note}</td>
+                    </tr>`;
+                const groupRow = (key, label, rowClass) => `
+                    <tr class="${rowClass} fw-bold">
+                        <td>${label}</td>
+                        <td class="text-end">${n((grp[key] || {}).matches)}</td>
+                        <td class="text-end">${n((grp[key] || {}).cves)}</td>
+                        <td class="text-end">${pct((grp[key] || {}).matches)}</td>
+                        <td></td>
+                    </tr>`;
+                const dis = cls.disagreements || {};
+
+                let html = `
+                    <div class="card mb-3 border-info bg-light">
+                        <div class="card-body py-2">
+                            <div class="row align-items-center">
+                                <div class="col-md-7">
+                                    <h6 class="mb-1 text-primary"><i class="bi bi-hdd-network"></i> 타깃 시스템</h6>
+                                    <div class="small">
+                                        <strong>OS:</strong> ${esc(targetOs.distribution || 'RHEL')} ${esc(targetOs.os_version || targetOs.os_major || '')} (${esc(targetOs.architecture || 'x86_64')}) &nbsp;|&nbsp;
+                                        <strong>커널:</strong> <code>${esc(targetOs.kernel || 'N/A')}</code><br>
+                                        <strong>VEX 판정 기준 스트림:</strong> ${esc(data.target_stream || '')} &nbsp;|&nbsp;
+                                        <strong>VEX 데이터:</strong> ${esc(data.vex_archive || data.vex_source || '')}${data.vex_sync && data.vex_sync.checkpoint ? ` + 증분 ${esc(data.vex_sync.checkpoint.slice(0, 16).replace('T', ' '))} UTC까지` : ''}
+                                        ${data.vex_sync && data.vex_sync.ran_before_analysis ? `<div class="small text-muted">분석 전 증분 동기화: ${esc(data.vex_sync.before_analysis_message || data.vex_sync.last_message || '')}</div>` : ''}
+                                        ${data.metadata_found ? '' : (data.os_inferred_from_sbom ? '<span class="badge bg-info text-dark ms-1">OS 메타데이터 없음 · SBOM에서 OS 추정</span>' : '<span class="badge bg-warning text-dark ms-1">OS 메타데이터 없음 · 기본값 RHEL 9 사용</span>')}
+                                    </div>
+                                </div>
+                                <div class="col-md-5 text-md-end mt-2 mt-md-0">
+                                    <span class="badge bg-primary fs-6">Red Hat VEX 교차 확인: ${n((grp.A || {}).matches)}건</span>
+                                    <div class="text-muted small">Grype 전체 매치 ${n(total.matches)}건 · 고유 CVE ${n(total.cves)}개</div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="alert alert-secondary small">
+                        <strong><i class="bi bi-info-circle"></i> 판정 기준:</strong>
+                        Red Hat은 자사가 배포하는 패키지의 CVE를 직접 분석하고 수정 사항을 백포트하며, 그 판정을 제품 스트림별 CSAF VEX로 공개합니다.
+                        따라서 Red Hat 패키지의 취약 여부는 <strong>Red Hat VEX를 최종 기준</strong>으로 삼습니다.
+                        Red Hat VEX에 근거가 없는 Grype 단독 탐지 결과는 조치 대상에서 제외하고 참고로만 표시합니다.
+                        ${outOfScope.count ? `<br><strong>분석 범위 밖:</strong> Red Hat 이외 공급사 패키지 ${n(outOfScope.count)}개는 Red Hat VEX와 Grype RHEL 데이터 어디에도 없으므로 별도 점검이 필요합니다.` : ''}
+                    </div>
+
+                    <div class="card impact-card shadow mb-3" aria-label="패키지 업데이트 예상 효과">
+                        <div class="card-body p-4">
+                            <div class="small text-uppercase fw-semibold mb-3">Red Hat 수정 빌드 적용 시 예상 효과</div>
+                            <div class="row align-items-center text-center g-3">
+                                <div class="col-sm-5">
+                                    <div class="impact-number">${n(actionableCount)}</div>
+                                    <div class="small mt-2">조치 대상 매치 (고유 CVE ${n(c('actionable').cves)}개)</div>
+                                </div>
+                                <div class="col-sm-2 fs-1" aria-hidden="true">→</div>
+                                <div class="col-sm-5">
+                                    <div class="impact-number" id="impactRemaining">${n(actionableCount)}</div>
+                                    <div class="small mt-2">업데이트 후 잔여 예상</div>
+                                </div>
+                            </div>
+                            <div class="impact-track mt-4" aria-hidden="true"><div id="impactFill" class="impact-fill"></div></div>
+                            <div class="text-center fw-semibold mt-3">${actionableCount ? `권장 패키지 ${n(pkgUpdates.length)}개 업데이트로 조치 대상 ${n(actionableCount)}건 해소 예상` : 'Red Hat VEX 기준으로 지금 적용할 수정 빌드가 없습니다.'}</div>
+                            <div class="text-center small opacity-75 mt-1">패치 미제공(Red Hat 판정) ${n(c('affected_no_fix').matches)}건은 업데이트로 해소되지 않습니다. 실제 해소 여부는 재스캔으로 확인하세요.</div>
+                        </div>
+                    </div>
+
+                    <div class="card border-success mb-3">
+                        <div class="card-header bg-success text-white d-flex justify-content-between align-items-center">
+                            <h6 class="mb-0"><i class="bi bi-diagram-3"></i> Grype 탐지 결과 × Red Hat VEX 분류</h6>
+                            <span class="badge bg-light text-success fw-bold">${cls.all_classified ? '분류 누락 없음' : '분류 누락 있음'}</span>
+                        </div>
+                        <div class="card-body py-2">
+                            <table class="table table-bordered table-sm align-middle mb-2">
+                                <thead class="table-light">
+                                    <tr><th>구분</th><th class="text-end">매치</th><th class="text-end">고유 CVE</th><th class="text-end">비율</th><th>설명</th></tr>
+                                </thead>
+                                <tbody>
+                                    ${groupRow('A', 'A. Red Hat VEX 교차 확인 (Grype ∩ VEX)', 'table-primary')}
+                                    ${categoryRow('actionable', '조치 대상 (수정 빌드 있음)', '설치 버전이 Red Hat 수정 빌드보다 낮음 → 업데이트 필요')}
+                                    ${categoryRow('affected_no_fix', '패치 미제공 (Red Hat 판정)', 'Will not fix · Fix deferred 등 → 위험 수용 또는 완화 조치')}
+                                    ${categoryRow('under_investigation', 'Red Hat 분석 중', '판정 대기 → 모니터링')}
+                                    ${categoryRow('vex_fixed_installed', '수정 빌드 이미 설치', 'VEX 수정 빌드 이상이 설치됨')}
+                                    ${categoryRow('not_affected', '영향 없음 (오탐)', 'Red Hat VEX known_not_affected → 제외')}
+                                    ${groupRow('B', 'B. Grype 단독 (Red Hat VEX 근거 없음)', 'table-warning')}
+                                    ${categoryRow('grype_only_no_vex', 'VEX 문서 없음', 'Red Hat이 이 CVE의 VEX를 발행하지 않음 (철회·미취급)')}
+                                    ${categoryRow('grype_only_no_entry', '이 패키지 항목 없음', `VEX 문서에 ${esc(data.target_stream || '')}의 해당 패키지 판정이 없음`)}
+                                    ${(grp.C || {}).matches ? groupRow('C', 'C. VEX 미확인', 'table-light') + categoryRow('vex_unverified', 'VEX 문서 확인 불가', '오프라인 캐시에 없거나 조회 실패 → Grype 단독으로 단정하지 않음') : ''}
+                                    <tr class="table-dark fw-bold"><td>Grype 전체 매치 (A + B${(grp.C || {}).matches ? ' + C' : ''})</td><td class="text-end">${n(total.matches)}</td><td class="text-end">${n(total.cves)}</td><td class="text-end">100.0%</td><td></td></tr>
+                                </tbody>
+                            </table>
+                            <div class="small text-muted">매치 = CVE × 설치 패키지 조합, 고유 CVE = 같은 CVE 번호를 한 번만 센 수입니다 (예: 커널 CVE 1개가 kernel·kernel-core 등 7개 패키지에 걸리면 매치 7건, 고유 CVE 1개). 같은 CVE라도 패키지마다 판정이 다를 수 있어 분류별 고유 CVE의 합은 전체보다 클 수 있고, 매치의 합은 항상 전체와 같습니다.
+                            ${freshnessNote(data, dis)}
+                        </div>
+                    </div>
+
+                    <ul class="nav nav-tabs mb-3" id="reportTabs" role="tablist">
+                        <li class="nav-item" role="presentation">
+                            <button class="nav-link active fw-bold" id="pkg-tab" data-bs-toggle="tab" data-bs-target="#pkg-view" type="button" role="tab">
+                                <i class="bi bi-box-seam"></i> 조치 대상 패키지 (${n(pkgUpdates.length)}개)
+                            </button>
+                        </li>
+                        <li class="nav-item" role="presentation">
+                            <button class="nav-link fw-bold" id="cve-tab" data-bs-toggle="tab" data-bs-target="#cve-view" type="button" role="tab">
+                                <i class="bi bi-shield-exclamation"></i> 매치별 상세 (${n(data.vulnerabilities.length)}건)
+                            </button>
+                        </li>
+                        ${outOfScope.count ? `<li class="nav-item" role="presentation"><button class="nav-link fw-bold" id="oos-tab" data-bs-toggle="tab" data-bs-target="#oos-view" type="button" role="tab"><i class="bi bi-box"></i> 범위 밖 패키지 (${n(outOfScope.count)}개)</button></li>` : ''}
+                    </ul>
+
+                    <div class="tab-content" id="reportTabsContent">
+                        <div class="tab-pane fade show active" id="pkg-view" role="tabpanel">
+                            <div class="table-responsive" style="max-height: 420px; overflow-y: auto;">
+                                <table class="table table-hover table-striped table-sm align-middle mb-0">
+                                    <thead class="table-dark sticky-top">
+                                        <tr><th>패키지명</th><th>현재 버전</th><th>Red Hat 수정 버전</th><th class="text-center">해결 CVE</th><th>CVE 목록</th></tr>
+                                    </thead>
+                                    <tbody>
+                                    ${pkgUpdates.length === 0
+                                        ? '<tr><td colspan="5" class="text-center py-4 text-muted">Red Hat VEX 기준 업데이트가 필요한 패키지가 없습니다.</td></tr>'
+                                        : pkgUpdates.map(pu => `
+                                        <tr>
+                                            <td class="fw-bold text-primary">${esc(pu.pkg_name)}</td>
+                                            <td><code>${esc(pu.installed_version)}</code></td>
+                                            <td><code class="text-success">${esc(pu.target_fixed_version)}</code></td>
+                                            <td class="text-center"><span class="badge bg-danger">${n(pu.cve_count)}건</span>${pu.severity_high_critical_count ? `<div class="small text-danger">중요 이상 ${n(pu.severity_high_critical_count)}</div>` : ''}</td>
+                                            <td><div class="cve-scroll-box">${(pu.cve_list || []).map(cv => cveLink(cv.cve_id, 'badge bg-secondary text-decoration-none me-1 mb-1')).join('')}</div></td>
+                                        </tr>`).join('')}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                        <div class="tab-pane fade" id="cve-view" role="tabpanel">
+                            <div class="d-flex gap-2 align-items-center mb-2">
+                                <label class="small text-muted" for="categoryFilter">분류</label>
+                                <select id="categoryFilter" class="form-select form-select-sm w-auto">
+                                    <option value="">전체</option>
+                                    ${Object.entries(CATEGORY_LABELS).filter(([k]) => c(k).matches).map(([k, label]) => `<option value="${k}">${esc(label)} (${n(c(k).matches)})</option>`).join('')}
+                                </select>
+                                <input id="detailSearch" class="form-control form-control-sm w-auto" placeholder="CVE 또는 패키지 검색">
+                                <span id="detailCount" class="small text-muted"></span>
+                            </div>
+                            ${data.vex_only ? '<div class="small text-muted mb-2">상세 목록은 Red Hat VEX 교차 확인(A) 항목만 표시합니다. 전체를 보려면 왼쪽의 필터를 해제하고 다시 분석하세요.</div>' : ''}
+                            <div class="table-responsive" style="max-height: 580px; overflow-y: auto;">
+                                <table class="table table-hover table-striped table-sm align-middle mb-0">
+                                    <thead class="table-dark sticky-top">
+                                        <tr><th>CVE</th><th>패키지</th><th>설치 버전</th><th>Red Hat 수정 버전</th><th>심각도</th><th>분류 / 근거</th></tr>
+                                    </thead>
+                                    <tbody id="detailBody"></tbody>
+                                </table>
+                            </div>
+                        </div>
+                        ${outOfScope.count ? `
+                        <div class="tab-pane fade" id="oos-view" role="tabpanel">
+                            <p class="small text-muted">SBOM의 공급사(supplier)가 Red Hat이 아닌 패키지입니다. Red Hat VEX와 Grype RHEL 데이터의 분석 범위 밖이므로 공급사 보안 공지로 별도 점검하세요.</p>
+                            <ul class="small font-monospace">${(outOfScope.packages || []).map(p => `<li>${esc(p)}</li>`).join('')}</ul>
+                            ${outOfScope.count > (outOfScope.packages || []).length ? `<div class="small text-muted">외 ${n(outOfScope.count - outOfScope.packages.length)}개</div>` : ''}
+                        </div>` : ''}
+                    </div>
+                `;
+                container.innerHTML = html;
+                renderDetailRows(data.vulnerabilities);
+                container.querySelector('#categoryFilter').addEventListener('change', () => renderDetailRows(data.vulnerabilities));
+                container.querySelector('#detailSearch').addEventListener('input', () => renderDetailRows(data.vulnerabilities));
+                if (actionableCount > 0) {
+                    const remaining = container.querySelector('#impactRemaining');
+                    const fill = container.querySelector('#impactFill');
+                    const start = performance.now();
+                    const duration = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 2200;
+                    const animateImpact = (now) => {
+                        const fraction = duration ? Math.min((now - start) / duration, 1) : 1;
+                        const eased = 1 - Math.pow(1 - fraction, 3);
+                        remaining.textContent = Math.round(actionableCount * (1 - eased)).toLocaleString('ko-KR');
+                        fill.style.width = `${(1 - eased) * 100}%`;
+                        if (fraction < 1) requestAnimationFrame(animateImpact);
+                    };
+                    requestAnimationFrame(animateImpact);
+                }
+
+            } catch (err) {
+                loading.classList.add('d-none');
+                submitBtn.disabled = false;
+                metaBadge.textContent = '통신 오류';
+                metaBadge.className = 'badge bg-danger';
+                container.innerHTML = `<div class="alert alert-danger">서버 통신 중 오류가 발생했습니다: ${esc(err.message)}</div>`;
+            } finally {
+                clearInterval(progressTimer);
+            }
+        });
+
+        let lastResultData = null;
+        let reportObjectUrl = null;
+        window.addEventListener('beforeunload', () => {
+            if (reportObjectUrl) URL.revokeObjectURL(reportObjectUrl);
+        });
+    </script>
+
+    <script src="{{ url_for('static', filename='vendor/bootstrap/bootstrap.bundle.min.js') }}"></script>
+</body>
+</html>

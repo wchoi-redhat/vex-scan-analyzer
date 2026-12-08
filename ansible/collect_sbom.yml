@@ -1,0 +1,125 @@
+---
+- name: Collect SBOM and OS facts from target RHEL node
+  hosts: target_rhel
+  gather_facts: true
+  vars:
+    sbom_output_dir: /tmp/sbom
+    # Files are named after the inventory name (= the host value entered in the UI)
+    # so the app can find them; the real hostname is kept inside the metadata.
+    sbom_filename: "{{ inventory_hostname }}-sbom.json"
+    meta_filename: "{{ inventory_hostname }}-meta.json"
+    syft_image: registry.redhat.io/hi/syft:latest
+    offline_mode: false
+
+  tasks:
+    - name: Create temporary SBOM directory
+      file:
+        path: "{{ sbom_output_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Save target OS metadata
+      copy:
+        content: |
+          {
+            "hostname": "{{ ansible_hostname }}",
+            "distribution": "{{ ansible_distribution }}",
+            "os_version": "{{ ansible_distribution_version }}",
+            "os_major": "{{ ansible_distribution_major_version }}",
+            "architecture": "{{ ansible_architecture }}",
+            "kernel": "{{ ansible_kernel }}"
+          }
+        dest: "{{ sbom_output_dir }}/{{ meta_filename }}"
+        mode: "0644"
+
+    # RHEL 9/10 keep the RPM DB in SQLite (rpmdb.sqlite), RHEL 8 in BerkeleyDB
+    # (Packages); Syft's rpm-db-cataloger reads both. /var/lib/rpm is a symlink to
+    # /usr/lib/sysimage/rpm on RHEL 10, so resolve it before copying.
+    - name: Stage RPM database for container scanning
+      shell: |
+        set -euo pipefail
+        shopt -s nullglob
+        src=$(readlink -f /var/lib/rpm)
+        dest={{ sbom_output_dir }}/rootfs/var/lib/rpm
+        mkdir -p "$dest"
+        files=("$src"/rpmdb.sqlite* "$src"/Package[s] "$src"/Packages.d[b])  # globs: missing files drop out
+        if [ -z "${files[*]:-}" ]; then
+          echo "No RPM database (rpmdb.sqlite, Packages, Packages.db) found in $src" >&2
+          exit 1
+        fi
+        cp --preserve=timestamps "${files[@]}" "$dest"/
+        printf '%s\n' "${files[@]##*/}"
+      args:
+        executable: /bin/bash
+      register: staged_rpmdb
+      changed_when: true
+
+    - name: Pull RHHI Syft image
+      command:
+        argv:
+          - podman
+          - pull
+          - "{{ syft_image }}"
+      changed_when: false
+      when: not offline_mode | bool
+
+    - name: Require locally imported RHHI Syft image in offline mode
+      command:
+        argv:
+          - podman
+          - image
+          - exists
+          - "{{ syft_image }}"
+      changed_when: false
+      when: offline_mode | bool
+
+    - name: Generate SPDX SBOM with RHHI Syft
+      shell: >-
+        podman run --rm {{ '--pull=never --network=none -e SYFT_CHECK_FOR_APP_UPDATE=false' if offline_mode | bool else '--pull=missing' }}
+        -v {{ sbom_output_dir }}/rootfs:/scan:ro,z
+        {{ syft_image }}
+        dir:/scan
+        --select-catalogers +rpm-db-cataloger
+        --source-name {{ ansible_hostname | quote }}
+        --source-version {{ ansible_distribution_version | quote }}
+        --output spdx-json
+        > {{ sbom_output_dir }}/{{ sbom_filename }}
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    # Read the SBOM through Ansible (no python3 binary needed on minimal RHEL 8 hosts)
+    - name: Read generated SBOM
+      slurp:
+        src: "{{ sbom_output_dir }}/{{ sbom_filename }}"
+      register: sbom_raw
+
+    - name: Require a nonempty SBOM
+      vars:
+        rpm_packages: >-
+          {{ (sbom_raw.content | b64decode | from_json).packages | default([])
+             | selectattr('externalRefs', 'defined') | map(attribute='externalRefs') | flatten
+             | selectattr('referenceType', 'equalto', 'purl')
+             | selectattr('referenceLocator', 'match', '^pkg:rpm/') | list }}
+      assert:
+        that:
+          - rpm_packages | length > 0
+        fail_msg: "Syft found no RPM packages in {{ staged_rpmdb.stdout_lines | join(', ') }}; refusing to run a misleading scan."
+        success_msg: "SBOM contains {{ rpm_packages | length }} RPM packages"
+
+    - name: Fetch SBOM to analysis node
+      fetch:
+        src: "{{ sbom_output_dir }}/{{ sbom_filename }}"
+        dest: "{{ analysis_path }}{{ sbom_filename }}"
+        flat: true
+
+    - name: Fetch OS metadata to analysis node
+      fetch:
+        src: "{{ sbom_output_dir }}/{{ meta_filename }}"
+        dest: "{{ analysis_path }}{{ meta_filename }}"
+        flat: true
+
+    - name: Clean up target temporary files
+      file:
+        path: "{{ sbom_output_dir }}"
+        state: absent

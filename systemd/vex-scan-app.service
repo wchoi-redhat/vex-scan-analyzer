@@ -1,0 +1,31 @@
+[Unit]
+Description=RHEL VEX & SBOM Scanner (Host Direct Python Service)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/vex-scan-app
+ExecStart=/usr/bin/python3 app.py
+Restart=always
+RestartSec=5s
+Environment=PYTHONUNBUFFERED=1
+Environment=SBOM_DIR=/var/lib/vex-scan-app/data/sbom
+Environment=VEX_DATA_DIR=/var/lib/vex-scan-app/data/vex_db
+Environment=GRYPE_IMAGE=registry.redhat.io/hi/grype:latest
+
+# Red Hat VEX judgement stream: mainline | eus | e4s | aus
+Environment=RHEL_STREAM=mainline
+# Automatic incremental VEX sync (online mode, after the first full archive sync)
+Environment=VEX_AUTO_SYNC_HOURS=6
+Environment=VEX_SYNC_MAX_AGE_MIN=60
+# Weekly Red Hat snapshot (archive_latest.txt) check + rebuild; 0 = incremental only
+Environment=VEX_ARCHIVE_AUTO_UPDATE=1
+
+# Optional site configuration; do not commit credentials.
+EnvironmentFile=-/etc/vex-scan-app.env
+
+[Install]
+WantedBy=multi-user.target

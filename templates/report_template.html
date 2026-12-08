@@ -1,0 +1,177 @@
+{%- set cls = classification or {} -%}
+{%- set cat = cls.categories or {} -%}
+{%- set grp = cls.groups or {} -%}
+{%- set total = (cls.total or {}).matches or 0 -%}
+{%- macro count(bucket) -%}{{ "{:,}".format((bucket or {}).matches or 0) }}{%- endmacro -%}
+{%- macro cves(bucket) -%}{{ "{:,}".format((bucket or {}).cves or 0) }}{%- endmacro -%}
+{%- macro ratio(bucket) -%}{{ "%.1f"|format((((bucket or {}).matches or 0) / total * 100) if total else 0) }}%{%- endmacro -%}
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <title>Security Analysis Report - {{ target_os.hostname or host }}</title>
+    <style>
+        @media print {
+            .no-print { display: none; }
+            body { font-size: 10pt; margin: 15mm; }
+            .page-break { page-break-before: always; }
+        }
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; line-height: 1.5; color: #333; margin: 40px; }
+        .header { border-bottom: 3px solid #e00; padding-bottom: 10px; margin-bottom: 30px; display: flex; justify-content: space-between; align-items: flex-end; }
+        .header h1 { margin: 0; color: #e00; font-size: 24pt; }
+        .section-title { background: #f8f9fa; border-left: 5px solid #e00; padding: 8px 15px; margin-top: 30px; margin-bottom: 15px; font-size: 16pt; font-weight: bold; }
+        table { width: 100%; border-collapse: collapse; margin-bottom: 20px; }
+        th, td { border: 1px solid #dee2e6; padding: 6px 8px; text-align: left; vertical-align: top; }
+        th { background-color: #343a40; color: white; }
+        .num { text-align: right; white-space: nowrap; }
+        .group-a td { background: #e7f1ff; font-weight: bold; }
+        .group-b td { background: #fff8e1; font-weight: bold; }
+        .group-c td { background: #f1f3f5; font-weight: bold; }
+        .indent { padding-left: 24px; }
+        .total td { background: #343a40; color: #fff; font-weight: bold; }
+        .summary-box { display: flex; gap: 16px; margin-bottom: 20px; }
+        .summary-item { flex: 1; border: 1px solid #ddd; padding: 12px; text-align: center; border-radius: 5px; }
+        .summary-item .value { font-size: 20pt; font-weight: bold; display: block; }
+        .summary-item .label { font-size: 9pt; color: #666; }
+        .note { background: #f8f9fa; border: 1px solid #dee2e6; border-radius: 4px; padding: 10px 14px; font-size: 10pt; }
+        .badge { padding: 2px 6px; border-radius: 3px; font-size: 8pt; font-weight: bold; background-color: #dc3545; color: white; }
+        .cve-list { font-family: monospace; font-size: 8pt; }
+        .footer { margin-top: 50px; font-size: 9pt; color: #999; text-align: center; border-top: 1px solid #eee; padding-top: 10px; }
+    </style>
+</head>
+<body>
+    <div class="no-print" style="margin-bottom: 20px; text-align: right;">
+        <button onclick="window.print()" style="padding: 10px 20px; cursor: pointer; background: #e00; color: white; border: none; border-radius: 4px; font-weight: bold;">
+            PDF로 저장 / 인쇄하기
+        </button>
+    </div>
+
+    <div class="header">
+        <div>
+            <h1>Security Analysis Report</h1>
+            <div style="font-size: 12pt;">Red Hat Enterprise Linux · Grype × Red Hat CSAF VEX</div>
+        </div>
+        <div style="text-align: right;">
+            <strong>Generated:</strong> {{ generated_at }}<br>
+            <strong>Target:</strong> {{ target_os.hostname }} ({{ host }})<br>
+            <strong>VEX 기준 스트림:</strong> {{ target_stream }}<br>
+            <strong>VEX 데이터:</strong> {{ vex_archive or vex_source }}{% if vex_sync and vex_sync.checkpoint %} + 증분 {{ vex_sync.checkpoint[:16] | replace('T', ' ') }} UTC까지{% endif %}
+        </div>
+    </div>
+
+    <div class="section-title">1. 요약</div>
+    <div class="summary-box">
+        <div class="summary-item">
+            <span class="value">{{ count(cls.total) }}</span>
+            <span class="label">Grype 탐지 매치 (고유 CVE {{ cves(cls.total) }})</span>
+        </div>
+        <div class="summary-item" style="border-color: #0d6efd; color: #0d6efd;">
+            <span class="value">{{ count(grp.A) }}</span>
+            <span class="label">Red Hat VEX 교차 확인 (고유 CVE {{ cves(grp.A) }})</span>
+        </div>
+        <div class="summary-item" style="border-color: #dc3545; color: #dc3545;">
+            <span class="value">{{ count(cat.actionable) }}</span>
+            <span class="label">조치 대상 매치 · 패키지 {{ (package_updates or [])|length }}개</span>
+        </div>
+        <div class="summary-item" style="border-color: #ffc107; color: #997404;">
+            <span class="value">{{ count(grp.B) }}</span>
+            <span class="label">Grype 단독 (고유 CVE {{ cves(grp.B) }})</span>
+        </div>
+    </div>
+    <div class="note">
+        <strong>판정 기준.</strong> Red Hat은 자사가 배포하는 패키지의 CVE를 직접 분석하고 수정 사항을 백포트하며, 그 판정을 제품 스트림별 CSAF VEX로 공개합니다.
+        따라서 Red Hat 패키지의 취약 여부는 Red Hat VEX를 최종 기준으로 삼습니다. Red Hat VEX에 근거가 없는 Grype 단독 탐지 결과는 조치 대상에서 제외하고 참고로만 표시합니다.
+        {% if out_of_scope_packages and out_of_scope_packages.count %}
+        <br><strong>분석 범위 밖.</strong> Red Hat 이외 공급사 패키지 {{ out_of_scope_packages.count }}개는 Red Hat VEX와 Grype RHEL 데이터 어디에도 없으므로 공급사 보안 공지로 별도 점검해야 합니다.
+        {% endif %}
+    </div>
+    <p>
+        Red Hat VEX 기준 업데이트가 필요한 매치는 {{ count(cat.actionable) }}건(고유 CVE {{ cves(cat.actionable) }}개)이며, 권장 패키지 {{ (package_updates or [])|length }}개를 업데이트하면 해소될 것으로 예상됩니다.
+        Red Hat이 패치를 제공하지 않는 매치 {{ count(cat.affected_no_fix) }}건은 업데이트로 해소되지 않으므로 위험 수용 또는 완화 조치 대상입니다. 실제 해소 여부는 재스캔으로 확인하세요.
+    </p>
+
+    <div class="section-title">2. 대상 시스템</div>
+    <table>
+        <tr>
+            <th>Hostname</th><td>{{ target_os.hostname }}</td>
+            <th>OS</th><td>{{ target_os.distribution }} {{ target_os.os_version }}</td>
+        </tr>
+        <tr>
+            <th>Kernel</th><td>{{ target_os.kernel }}</td>
+            <th>Architecture</th><td>{{ target_os.architecture }}</td>
+        </tr>
+    </table>
+
+    <div class="section-title">3. Grype 탐지 결과 × Red Hat VEX 분류</div>
+    <table>
+        <thead>
+            <tr><th>구분</th><th class="num">매치</th><th class="num">고유 CVE</th><th class="num">비율</th><th>의미</th></tr>
+        </thead>
+        <tbody>
+            <tr class="group-a"><td>A. Red Hat VEX 교차 확인 (Grype ∩ VEX)</td><td class="num">{{ count(grp.A) }}</td><td class="num">{{ cves(grp.A) }}</td><td class="num">{{ ratio(grp.A) }}</td><td></td></tr>
+            <tr><td class="indent">조치 대상 (수정 빌드 있음)</td><td class="num">{{ count(cat.actionable) }}</td><td class="num">{{ cves(cat.actionable) }}</td><td class="num">{{ ratio(cat.actionable) }}</td><td>설치 버전이 Red Hat 수정 빌드보다 낮음 → 업데이트</td></tr>
+            <tr><td class="indent">패치 미제공 (Red Hat 판정)</td><td class="num">{{ count(cat.affected_no_fix) }}</td><td class="num">{{ cves(cat.affected_no_fix) }}</td><td class="num">{{ ratio(cat.affected_no_fix) }}</td><td>Will not fix · Fix deferred 등 → 위험 수용·완화</td></tr>
+            <tr><td class="indent">Red Hat 분석 중</td><td class="num">{{ count(cat.under_investigation) }}</td><td class="num">{{ cves(cat.under_investigation) }}</td><td class="num">{{ ratio(cat.under_investigation) }}</td><td>판정 대기 → 모니터링</td></tr>
+            <tr><td class="indent">수정 빌드 이미 설치</td><td class="num">{{ count(cat.vex_fixed_installed) }}</td><td class="num">{{ cves(cat.vex_fixed_installed) }}</td><td class="num">{{ ratio(cat.vex_fixed_installed) }}</td><td>VEX 수정 빌드 이상이 설치됨</td></tr>
+            <tr><td class="indent">영향 없음 (오탐)</td><td class="num">{{ count(cat.not_affected) }}</td><td class="num">{{ cves(cat.not_affected) }}</td><td class="num">{{ ratio(cat.not_affected) }}</td><td>Red Hat VEX known_not_affected → 제외</td></tr>
+            <tr class="group-b"><td>B. Grype 단독 (Red Hat VEX 근거 없음)</td><td class="num">{{ count(grp.B) }}</td><td class="num">{{ cves(grp.B) }}</td><td class="num">{{ ratio(grp.B) }}</td><td></td></tr>
+            <tr><td class="indent">VEX 문서 없음</td><td class="num">{{ count(cat.grype_only_no_vex) }}</td><td class="num">{{ cves(cat.grype_only_no_vex) }}</td><td class="num">{{ ratio(cat.grype_only_no_vex) }}</td><td>Red Hat이 VEX를 발행하지 않은 CVE (철회·미취급)</td></tr>
+            <tr><td class="indent">이 패키지 항목 없음</td><td class="num">{{ count(cat.grype_only_no_entry) }}</td><td class="num">{{ cves(cat.grype_only_no_entry) }}</td><td class="num">{{ ratio(cat.grype_only_no_entry) }}</td><td>VEX 문서에 {{ target_stream }}의 해당 패키지 판정이 없음</td></tr>
+            {% if (grp.C or {}).matches %}
+            <tr class="group-c"><td>C. VEX 미확인</td><td class="num">{{ count(grp.C) }}</td><td class="num">{{ cves(grp.C) }}</td><td class="num">{{ ratio(grp.C) }}</td><td>오프라인 캐시에 없거나 조회 실패 — Grype 단독으로 단정하지 않음</td></tr>
+            {% endif %}
+            <tr class="total"><td>Grype 전체 매치</td><td class="num">{{ count(cls.total) }}</td><td class="num">{{ cves(cls.total) }}</td><td class="num">100.0%</td><td>{{ '분류 누락 없음' if cls.all_classified else '분류 누락 있음' }}</td></tr>
+        </tbody>
+    </table>
+    {% set dis = cls.disagreements or {} %}
+    {% set fr = data_freshness or {} %}
+    <p style="font-size: 9pt; color: #666;">데이터 기준 시각: Grype DB 빌드 {{ (fr.grype_db_built or '알 수 없음')[:16] | replace('T', ' ') }} UTC · Red Hat VEX {{ (fr.vex_data_time or '알 수 없음')[:16] | replace('T', ' ') }} UTC</p>
+    {% if fr.vex_older %}
+    <div class="note" style="border-color: #ffc107; background: #fff8e1;">
+        <strong>데이터 기준일 차이.</strong> 로컬 Red Hat VEX가 Grype DB보다 오래되었습니다.
+        Grype는 수정 빌드를 알지만 VEX에 아직 반영되지 않은 매치 {{ dis.affected_no_fix_grype_fixed or 0 }}건이 '패치 미제공'으로, Grype가 더 새 수정 빌드를 아는 조치 대상 {{ dis.actionable_grype_newer_fix or 0 }}건이 VEX의 이전 수정 버전으로 표시되었습니다. VEX 동기화 후 재분석을 권장합니다.
+    </div>
+    {% endif %}
+    <p style="font-size: 9pt; color: #666;">매치 = CVE × 설치 패키지 조합, 고유 CVE = 같은 CVE 번호를 한 번만 센 수. 같은 CVE라도 패키지마다 판정이 다를 수 있어 분류별 고유 CVE의 합은 전체보다 클 수 있으며, 매치의 합은 항상 전체와 같습니다.</p>
+
+    <div class="page-break"></div>
+
+    <div class="section-title">4. 조치 대상: 권장 패키지 업데이트</div>
+    <p>Red Hat VEX가 수정 빌드를 확인한 항목만 포함합니다. 적용 후 재스캔으로 결과를 확인하세요.</p>
+    <table>
+        <thead>
+            <tr>
+                <th style="width: 22%;">Package</th>
+                <th>Current Version</th>
+                <th>Red Hat Fixed Version</th>
+                <th class="num">Resolved CVEs</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for pu in package_updates or [] %}
+            <tr>
+                <td style="font-weight: bold;">{{ pu.pkg_name }}</td>
+                <td>{{ pu.installed_version }}</td>
+                <td style="color: green; font-weight: bold;">{{ pu.target_fixed_version }}</td>
+                <td>
+                    <span class="badge">{{ pu.cve_count }} 건</span>
+                    <div class="cve-list" style="margin-top: 5px;">{{ pu.cve_list | map(attribute='cve_id') | join(', ') }}</div>
+                </td>
+            </tr>
+            {% else %}
+            <tr><td colspan="4" style="text-align: center; color: #666;">Red Hat VEX 기준 업데이트가 필요한 패키지가 없습니다.</td></tr>
+            {% endfor %}
+        </tbody>
+    </table>
+
+    {% if out_of_scope_packages and out_of_scope_packages.count %}
+    <div class="section-title">5. 분석 범위 밖 패키지</div>
+    <p>SBOM의 공급사(supplier)가 Red Hat이 아닌 패키지 {{ out_of_scope_packages.count }}개입니다. 공급사 보안 공지로 별도 점검하세요.</p>
+    <div class="cve-list">{{ (out_of_scope_packages.packages or []) | join(', ') }}</div>
+    {% endif %}
+
+    <div class="footer">
+        &copy; 2026 Red Hat Hardened Images Scan Utility | Confidential Security Report
+    </div>
+</body>
+</html>

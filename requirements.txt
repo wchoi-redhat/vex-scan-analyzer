@@ -1,0 +1,4 @@
+flask==3.0.0
+requests==2.31.0
+ansible-runner==2.3.4
+zstandard==0.22.0
